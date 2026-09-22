@@ -42,6 +42,7 @@ test('summary refresh retains trade volume and leaves independent financial card
 test('a background position response refreshes counts without rebuilding the inactive position table', () => {
   let refreshes = 0;
   const context = vm.createContext({
+    updateComboLegFilter() {}, loadComboLegCounts() {},
     $: id => {
       assert.equal(id, 'posWrap', 'inactive view should not touch its table rows');
       return { classList: { contains: () => false } };

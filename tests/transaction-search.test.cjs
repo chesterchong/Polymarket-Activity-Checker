@@ -28,6 +28,8 @@ function harness({ records = [], positions = [], params = {} } = {}) {
   const context = vm.createContext({
     allRecords: records, allPositions: positions, filteredRecords: [], lastParams: params,
     positionGroupCache: null, searchByTx: false, catFilter: new Set(), posStatusFilter: new Set(),
+    comboLegFilter: '', comboLegCounts: new Map(),
+    updateComboLegFilter() {}, loadComboLegCounts() {},
     marketFilter: null, sortDir: 'desc',
     recCategory: record => record.isCombo ? 'combo' : 'single',
     dateBound: id => context.$(id).value === '' ? null : Number(context.$(id).value),
@@ -42,7 +44,7 @@ function harness({ records = [], positions = [], params = {} } = {}) {
       return elements.get(id);
     }
   });
-  const names = ['transactionMatches', 'updateSearchMode', 'applySearch', 'positionGroupKey', 'positionOutcomeKey',
+  const names = ['comboLegCount', 'matchesComboLegCount', 'transactionMatches', 'updateSearchMode', 'applySearch', 'positionGroupKey', 'positionOutcomeKey',
     'positionActivityGroups', 'positionGroupFor', 'positionTradesFor', 'positionViewRows', 'searchPositions'];
   vm.runInContext(names.map(productionFunction).join('\n'), context);
   return context;

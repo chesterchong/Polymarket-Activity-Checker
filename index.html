@@ -404,7 +404,10 @@ tbody tr.pos-detail:hover{background:transparent;}
 /* results bar extras */
 input[type="date"]{height:30px; border:1px solid var(--border); background:var(--card); color:var(--foreground); font-family:inherit; font-size:12px; padding:0 8px; color-scheme:light dark;}
 /* multi-select category chips ("Funding only" is a preset for deposit+withdrawal) */
-.fchips{display:inline-flex; align-items:center; gap:6px;}
+.fchips{display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;}
+.combo-leg-control{display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap; max-width:100%;}
+.combo-leg-control[hidden]{display:none;}
+.combo-leg-note{font-size:11px; color:var(--muted-foreground);}
 .fchip{
   height:32px; border:1px solid var(--border); border-radius:999px; background:var(--background);
   color:var(--muted-foreground); font-size:12px; padding:0 14px; cursor:pointer; font-family:inherit;
@@ -615,6 +618,12 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
           <span class="fchip-sep" aria-hidden="true"></span>
           <button type="button" class="fchip" data-cat="single" title="Single-market trades">Single <span class="cnt">0</span></button>
           <button type="button" class="fchip" data-cat="combo" title="Combo trades">Combo <span class="cnt">0</span></button>
+          <span id="comboLegControl" class="combo-leg-control" hidden>
+            <select id="comboLegSel" aria-label="Combo leg count" aria-describedby="comboLegNote" title="Filter combos by number of legs">
+              <option value="">All legs</option>
+            </select>
+            <span id="comboLegNote" class="combo-leg-note" role="status"></span>
+          </span>
           <button type="button" class="fchip" data-cat="deposit" title="USDC deposits, including transfers received from other users">Deposit</button>
           <button type="button" class="fchip" data-cat="withdrawal" title="USDC withdrawals, including transfers sent to other users">Withdrawal</button>
           <button type="button" class="fchip" data-cat="rewards" title="Rewards, yield, rebates and referral payouts">Rewards</button>
@@ -761,6 +770,10 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
   // "Funding only" is a preset for {deposit, withdrawal} — the on-chain D/W records
   // already include user-to-user transfers (tips), so those are covered too.
   let catFilter = new Set(); // of "single" | "combo" | "deposit" | "withdrawal" | "rewards"
+  let comboLegFilter = "";
+  const comboLegCounts = new Map(); // immutable combo composition, keyed by condition ID
+  const comboLegAttempts = new Set();
+  let comboLegLoading = false;
   const FUNDING_CATS = ["deposit","withdrawal"];
   const REWARD_TYPES = new Set(["REWARD","YIELD","TAKER_REBATE","MAKER_REBATE","REFERRAL_REWARD"]);
   function recCategory(r){
@@ -1313,6 +1326,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     if(invalid.length) errBox.textContent = "Skipping invalid address" + (invalid.length>1?"es":"") + ": " + invalid.slice(0,3).join(", ") + (invalid.length>3?" …":"");
     if(!valid.length){ errBox.textContent = "Enter at least one valid 0x address (40 hex characters)."; return; }
     resetFilters({keepRows:true}); // a new search starts with clean search + filters (columns persist)
+    comboLegAttempts.clear();
 
     // build shared params — only the time range is applied at fetch time;
     // everything else filters client-side after the data is in
@@ -1541,6 +1555,8 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
 
   function renderAll(){
     positionGroupCache = null; posRenderKey = null;
+    updateComboLegFilter();
+    loadComboLegCounts();
     applySearch();
     renderSummary();
     loadFeesFor(filteredRecords); // async; resolves table and Values fee estimates
@@ -1583,6 +1599,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     const from = dateBound("dateFrom", false), to = dateBound("dateTo", true);
     const tSel = $("typeSel").value, sSel = $("sideSel").value;
     filteredRecords = allRecords.filter(r => {
+      if(!matchesComboLegCount(r)) return false;
       if(catFilter.size){
         const c = recCategory(r);
         if(!c || !catFilter.has(c)) return false;
@@ -2152,7 +2169,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       size, avgPrice: Number(c.entry_avg_price_usdc) || 0, curPrice: cur,
       initialValue: initial, currentValue: value,
       cashPnl: pnl, percentPnl: initial ? pnl / initial * 100 : 0,
-      redeemable: !!c.redeemable, isCombo: true, legs,
+      redeemable: !!c.redeemable, isCombo: true, legs, legs_total:c.legs_total,
       posStatus: /LOSS/.test(st) ? "loss" : /WIN/.test(st) ? "won" : "open",
       title: legs.map(l => {
         const m = l.market || {}, ev = m.event || {};
@@ -2311,7 +2328,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     });
   }
   function basePositions(){
-    let rows = searchPositions();
+    let rows = searchPositions().filter(matchesComboLegCount);
     const wantSingle = catFilter.has("single"), wantCombo = catFilter.has("combo");
     if(wantSingle || wantCombo) rows = rows.filter(p => p.isCombo ? wantCombo : wantSingle);
     return rows;
@@ -2395,12 +2412,14 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       + posCols.order.map(i => cells[i]).join("") + "</tr>";
   }
   function renderPositions(){
+    updateComboLegFilter();
+    loadComboLegCounts();
     if(!$("posWrap").classList.contains("active")){ refreshValues(); return; }
     const q = $("searchBox").value.trim();
     // progressive feed chunks re-dispatch here constantly — skip identical re-renders
     const key = [posRunSeq, posLoading, posLoaded, posError, allPositions.length, allRecords.length,
       lastParams.start, lastParams.end, $("dateFrom").value, $("dateTo").value, q.toLowerCase(), searchByTx,
-      [...catFilter].sort().join(","), [...posStatusFilter].sort().join(",")].join("|");
+      [...catFilter].sort().join(","), [...posStatusFilter].sort().join(","), comboLegFilter].join("|");
     if(key === posRenderKey) return;
     posRenderKey = key;
     // faceted chip counts: each family counts against the OTHER family's selection
@@ -2413,7 +2432,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     document.querySelectorAll(".fchip[data-pstat] .cnt").forEach(el =>
       el.textContent = (counts[el.parentElement.dataset.pstat] || 0).toLocaleString());
     const searchRows = searchPositions();
-    const statusApplied = searchRows.filter(matchesPositionStatus);
+    const statusApplied = searchRows.filter(matchesPositionStatus).filter(matchesComboLegCount);
     const catCounts = {single:0, combo:0};
     statusApplied.forEach(p => catCounts[p.isCombo ? "combo" : "single"]++);
     document.querySelectorAll('.fchip[data-cat="single"] .cnt, .fchip[data-cat="combo"] .cnt').forEach(el =>
@@ -3013,40 +3032,132 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     return h;
   }
 
-  async function fetchComboLegs(r){
+  function comboLegCount(r){
+    if(r.isCombo !== true) return null;
+    const total = Number(r.legs_total);
+    if(Number.isInteger(total) && total >= 2) return total;
+    if(Array.isArray(r.legs) && r.legs.length >= 2) return r.legs.length;
+    return comboLegCounts.get((r.conditionId || "").toLowerCase()) ?? null;
+  }
+  function matchesComboLegCount(r){
+    if(!comboLegFilter || !catFilter.has("combo") || r.isCombo !== true) return true;
+    const count = comboLegCount(r);
+    return comboLegFilter === "unknown" ? count == null : count === Number(comboLegFilter);
+  }
+  function syncComboLegResults(){
+    posRenderKey = null;
+    applySearch();
+    renderSummary();
+    $("emptyBox").classList.toggle("active", !filteredRecords.length);
+    if($("tableWrap").classList.contains("active")) renderTableChunk(true);
+  }
+  function updateComboLegFilter(){
+    const rows = allPositions.concat(allRecords).filter(r => r.isCombo === true);
+    let changed = false;
+    // Position snapshots can supply composition for activity without another request.
+    for(const r of rows){
+      const count = comboLegCount(r), key = (r.conditionId || "").toLowerCase();
+      if(count != null && key && comboLegCounts.get(key) !== count){
+        comboLegCounts.set(key, count);
+        changed = true;
+      }
+    }
+    const counts = new Set(rows.map(comboLegCount).filter(n => n != null));
+    if(comboLegFilter && comboLegFilter !== "unknown") counts.add(Number(comboLegFilter));
+    const unknown = rows.some(r => comboLegCount(r) == null);
+    const options = '<option value="">All legs</option>'
+      + [...counts].sort((a,b) => a-b).map(n => '<option value="'+n+'">'+n+' legs</option>').join("")
+      + (unknown || comboLegFilter === "unknown" ? '<option value="unknown">Unknown legs</option>' : "");
+    const select = $("comboLegSel");
+    if(select.innerHTML !== options) select.innerHTML = options;
+    select.value = comboLegFilter;
+    $("comboLegControl").hidden = !catFilter.has("combo");
+    $("comboLegNote").textContent = comboLegLoading ? "Loading leg counts…"
+      : unknown ? "Some leg counts unavailable" : "";
+    if(changed && comboLegFilter) syncComboLegResults();
+  }
+  async function loadComboLegCounts(){
+    if(!catFilter.has("combo") || comboLegLoading) return;
+    const pending = new Map();
+    for(const r of allPositions.concat(allRecords)){
+      const key = (r.conditionId || "").toLowerCase();
+      const attempt = (r.proxyWallet || "").toLowerCase() + "|" + key;
+      if(r.isCombo === true && key && r.proxyWallet && comboLegCount(r) == null && !comboLegAttempts.has(attempt))
+        pending.set(key, {r, attempt});
+    }
+    if(!pending.size) return;
+    const myRun = posRunSeq, queue = [...pending.values()];
+    comboLegLoading = true;
+    updateComboLegFilter();
+    try{
+      await Promise.all(Array.from({length:Math.min(4, queue.length)}, async () => {
+        while(queue.length && myRun === posRunSeq && catFilter.has("combo")){
+          const {r, attempt} = queue.shift();
+          comboLegAttempts.add(attempt);
+          try{ await fetchComboLegData(r); }catch(e){ /* keep unknown counts explicit */ }
+        }
+      }));
+    }finally{
+      comboLegLoading = false;
+      updateComboLegFilter();
+      // Counts describe immutable composition. Reapply them to the current data
+      // even if switching views started a newer position load during this batch.
+      posRenderKey = null;
+      refreshResults();
+      renderPositions();
+      // Include records arriving while the previous batch was loading.
+      loadComboLegCounts();
+    }
+  }
+  async function fetchComboLegData(r){
     const key = (r.conditionId||"").toLowerCase();
+    if(!key) throw new Error("Combo ID unavailable");
     if(comboCache.has(key)) return comboCache.get(key);
     const p = (async () => {
       // conditionId on a combo row == combo_condition_id; query by user, match by id
       const qs = new URLSearchParams({user: r.proxyWallet, market_id: r.conditionId, limit: "50"});
-      let res = await fetch("https://data-api.polymarket.com/v1/activity/combos?" + qs);
+      let res = await fetchWithRetry("https://data-api.polymarket.com/v1/activity/combos?" + qs, 1, 15000);
       if(!res.ok){ // param name fallback: fetch by user only and match client-side
-        res = await fetch("https://data-api.polymarket.com/v1/activity/combos?" + new URLSearchParams({user:r.proxyWallet, limit:"100"}));
+        res = await fetchWithRetry("https://data-api.polymarket.com/v1/activity/combos?" + new URLSearchParams({user:r.proxyWallet, limit:"100"}), 1, 15000);
       }
       if(!res.ok) throw new Error("HTTP " + res.status);
       const j = await res.json();
       const rows = Array.isArray(j) ? j : (j.activity || []);
-      const hit = rows.find(a => (a.combo_condition_id||"").toLowerCase() === key) || rows[0];
-      const legs = hit && hit.legs ? hit.legs : [];
-      // resolve leg titles via Gamma (batched), tolerate failure
-      const missing = legs.map(l=>l.leg_condition_id).filter(id => id && !titleCache.has(id.toLowerCase()));
-      if(missing.length){
-        try{
-          const gq = missing.map(id=>"condition_ids="+encodeURIComponent(id)).join("&");
-          const gres = await fetch("https://gamma-api.polymarket.com/markets?" + gq);
-          if(gres.ok){
-            const mkts = await gres.json();
-            for(const m of (Array.isArray(mkts)?mkts:[])){
-              if(m.conditionId) titleCache.set(m.conditionId.toLowerCase(), m.question || m.title || "");
-            }
-          }
-        }catch(e){/* leg ids shown instead */}
+      const hit = rows.find(a => (a.combo_condition_id||"").toLowerCase() === key);
+      if(!hit) throw new Error("Combo leg details unavailable");
+      const legs = Array.isArray(hit.legs) ? hit.legs : [];
+      const count = comboLegCount({...hit, isCombo:true});
+      if(count == null) throw new Error("Combo leg count unavailable");
+      comboLegCounts.set(key, count);
+      // A tooltip retry can recover metadata after the filter's batch failed.
+      if(comboLegFilter && !comboLegLoading){
+        syncComboLegResults();
+        updateComboLegFilter();
+        renderPositions();
       }
       return legs;
     })();
     comboCache.set(key, p);
     try{ const legs = await p; comboCache.set(key, legs); return legs; }
     catch(e){ comboCache.delete(key); throw e; }
+  }
+  async function fetchComboLegs(r){
+    const legs = await fetchComboLegData(r);
+    // resolve leg titles via Gamma (batched), tolerate failure
+    const missing = legs.map(l=>l.leg_condition_id).filter(id => id && !titleCache.has(id.toLowerCase()));
+    if(missing.length){
+      try{
+        const gq = missing.map(id=>"condition_ids="+encodeURIComponent(id)).join("&");
+        const gres = await fetch("https://gamma-api.polymarket.com/markets?" + gq);
+        if(gres.ok){
+          const mkts = await gres.json();
+          for(const m of (Array.isArray(mkts)?mkts:[])){
+            if(m.conditionId) titleCache.set(m.conditionId.toLowerCase(), m.question || m.title || "");
+          }
+        }
+      }catch(e){/* leg ids shown instead */}
+    }
+    return legs;
   }
 
   async function showTooltipFor(cell, x, y){
@@ -3294,6 +3405,8 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
   $("tabPositions").addEventListener("click", showPositions);
   $("loadMoreBtn").addEventListener("click", ()=>renderTableChunk(false));
   function refreshResults(){
+    updateComboLegFilter();
+    loadComboLegCounts();
     if(!allRecords.length){ renderPositions(); return; }
     applySearch();
     renderSummary();
@@ -3353,6 +3466,8 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     return catFilter.size === FUNDING_CATS.length && FUNDING_CATS.every(c => catFilter.has(c));
   }
   function updateFchips(){
+    if(!catFilter.has("combo")) comboLegFilter = "";
+    updateComboLegFilter();
     document.querySelectorAll(".fchip[data-cat]").forEach(b => b.classList.toggle("on", catFilter.has(b.dataset.cat)));
     $("fundingChip").classList.toggle("on", fundingActive());
   }
@@ -3362,6 +3477,12 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     refreshResults();
     renderPositions(); // Single/Combo also narrow the positions view
   }
+  $("comboLegSel").addEventListener("change", ()=>{
+    comboLegFilter = $("comboLegSel").value;
+    posRenderKey = null;
+    refreshResults();
+    renderPositions();
+  });
   // position status chips (multi-select, positions view only)
   document.querySelectorAll(".fchip[data-pstat]").forEach(b =>
     b.addEventListener("click", ()=>{
@@ -3980,6 +4101,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     updateSearchMode();
     if(!opts || !opts.keepRows){ $("rowsSel").value = "100"; pageSize = 100; }
     marketFilter = null; renderChips();
+    comboLegFilter = "";
     catFilter = new Set();
     updateFchips();
     posStatusFilter = new Set(); // show every matching market; chips narrow by status

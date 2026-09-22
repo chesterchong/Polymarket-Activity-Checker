@@ -47,6 +47,8 @@ function harness(options = {}) {
     lastParams: options.params || {},
     positionGroupCache: null,
     searchByTx: false,
+    comboLegFilter: '', comboLegCounts: new Map(),
+    updateComboLegFilter() {}, loadComboLegCounts() {},
     positionMarketTimeValue: () => '',
     positionMarketTimes: () => [],
     cacheMarketTime() {}, refreshMarketTimeCells() {}, loadMarketTimesFor() {},
@@ -71,7 +73,7 @@ function harness(options = {}) {
       return elements.get(id);
     },
   });
-  const names = ['zonedMidnight', 'zonedDayBound', 'dateBound', 'transactionMatches', 'positionGroupKey', 'positionOutcomeKey', 'positionActivityGroups', 'positionGroupFor', 'positionTradesFor', 'positionViewRows', 'searchPositions', 'basePositions', 'visiblePositions', 'sortPositionsByMarketTime', 'posStatus', 'positionStatusGroup', 'matchesPositionStatus', 'fetchWithRetry', 'fetchClosedPositions', 'fetchMissingClosedPositions', 'mapClosedPosition', 'computeFeeFor', 'feeUnavailable', 'positionFeeEstimate', 'positionFeeText', 'positionsCsv'];
+  const names = ['comboLegCount', 'matchesComboLegCount', 'zonedMidnight', 'zonedDayBound', 'dateBound', 'transactionMatches', 'positionGroupKey', 'positionOutcomeKey', 'positionActivityGroups', 'positionGroupFor', 'positionTradesFor', 'positionViewRows', 'searchPositions', 'basePositions', 'visiblePositions', 'sortPositionsByMarketTime', 'posStatus', 'positionStatusGroup', 'matchesPositionStatus', 'fetchWithRetry', 'fetchClosedPositions', 'fetchMissingClosedPositions', 'mapClosedPosition', 'computeFeeFor', 'feeUnavailable', 'positionFeeEstimate', 'positionFeeText', 'positionsCsv'];
   const constants = [html.match(/^  const fmtUsd = .+$/m)[0], html.match(/^  const csvCell = [^]*?^  };/m)[0]];
   vm.runInContext(constants.concat(names.map(productionFunction)).join('\n'), context, {filename: 'index.html extracted position window functions'});
   return {context, elements, calls};
