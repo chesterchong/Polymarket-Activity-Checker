@@ -442,7 +442,12 @@ button.badge-btn{border:none; cursor:pointer; font-family:inherit; line-height:1
 button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
 
 /* wallet tags + search history row: latest on the left, older to the right */
-.wallets-row{display:none; align-items:center; gap:12px;}
+.wallets-row{display:none; align-items:center; gap:12px; flex-wrap:wrap;}
+.wallet-profiles{display:flex; align-items:center; gap:12px; flex-wrap:wrap;}
+.wallet-profile{display:inline-flex; align-items:center; gap:5px; color:var(--foreground); font-size:12px; text-decoration:none;}
+.wallet-profile:hover{text-decoration:underline; text-underline-offset:3px;}
+.wallet-profile:focus-visible{outline:2px solid var(--primary); outline-offset:4px;}
+.wallet-profile svg{width:13px; height:13px; flex-shrink:0;}
 .wallets-row:has(.wallets.active){display:flex;}
 .wallets{display:none; gap:8px; flex-wrap:nowrap; overflow-x:auto; padding-bottom:2px;}
 .wallets.active{display:flex;}
@@ -574,6 +579,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     <div class="wallets-row">
       <div class="wallets" id="walletsBox"></div>
       <span class="hint" id="searchTimeNote"></span>
+      <span class="wallet-profiles" id="walletProfiles"></span>
     </div>
 
     <div class="results-bar" id="resultsBar">
@@ -1311,6 +1317,12 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
         + '#tokentxns" title="Copy the Polygonscan link" aria-label="Copy the Polygonscan link">⧉</button></span>';
     });
     box.innerHTML = cur.join("");
+    $("walletProfiles").innerHTML = currentWallets.map(a =>
+      '<a class="wallet-profile" href="https://polymarket.com/profile/' + esc(a)
+      + '" target="_blank" rel="noopener noreferrer" aria-label="Open Polymarket profile for ' + esc(a) + '">'
+      + 'Polymarket profile' + (currentWallets.length > 1 ? ' · ' + esc(short(a)) : '')
+      + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a>'
+    ).join("");
     box.classList.toggle("active", cur.length > 0);
   }
   $("walletsBox").addEventListener("click", e => {
