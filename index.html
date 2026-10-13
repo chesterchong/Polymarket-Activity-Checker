@@ -377,6 +377,12 @@ tr.pos-detail>td{display:table-cell !important; padding:0 !important; cursor:def
 tbody tr.pos-detail:hover{background:transparent;}
 .pos-hist{padding:10px 16px 14px 39px; background:var(--muted);}
 .pos-hist-note{color:var(--muted-foreground); font-size:12px; padding:10px 16px 10px 39px; background:var(--muted); white-space:normal;}
+.combo-markets{padding:14px 16px 10px 39px; background:var(--muted); white-space:normal;}
+.combo-markets h4{margin:0 0 10px; font-size:12px; color:var(--muted-foreground);}
+.combo-markets ol{margin:0; padding-left:20px;}
+.combo-markets li{padding:5px 0; font-size:13px;}
+.combo-markets a{text-decoration:underline; text-underline-offset:3px;}
+.combo-markets .badge{margin-right:6px;}
 .pos-hist table{width:auto; min-width:560px; font-size:12.5px;}
 .pos-hist th, .pos-hist td{display:table-cell !important; padding:5px 16px 5px 0; border-right:none; background:transparent;}
 .pos-hist th{position:static; font-size:10.5px;}
@@ -2973,6 +2979,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
   let ttToken = 0; // invalidates stale async renders
   const comboCache = new Map();  // conditionId -> legs array | Error
   const titleCache = new Map();  // leg conditionId -> market question
+  const legMarketCache = new Map(); // leg conditionId -> exact Gamma market metadata
 
   function hideTooltip(){ ttToken++; tooltip.style.display = "none"; }
 
@@ -3154,9 +3161,9 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     catch(e){ comboCache.delete(key); throw e; }
   }
   async function fetchComboLegs(r){
-    const legs = await fetchComboLegData(r);
-    // resolve leg titles via Gamma (batched), tolerate failure
-    const missing = legs.map(l=>l.leg_condition_id).filter(id => id && !titleCache.has(id.toLowerCase()));
+    const legs = Array.isArray(r.legs) && r.legs.length ? r.legs : await fetchComboLegData(r);
+    // Resolve exact markets, even when a snapshot already supplied their titles.
+    const missing = [...new Set(legs.map(l=>l.leg_condition_id).filter(id => id && !legMarketCache.has(id.toLowerCase())))];
     if(missing.length){
       try{
         const gq = missing.map(id=>"condition_ids="+encodeURIComponent(id)).join("&");
@@ -3164,7 +3171,10 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
         if(gres.ok){
           const mkts = await gres.json();
           for(const m of (Array.isArray(mkts)?mkts:[])){
-            if(m.conditionId) titleCache.set(m.conditionId.toLowerCase(), m.question || m.title || "");
+            if(m.conditionId && missing.some(id => id.toLowerCase() === m.conditionId.toLowerCase())){
+              titleCache.set(m.conditionId.toLowerCase(), m.question || m.title || "");
+              legMarketCache.set(m.conditionId.toLowerCase(), m);
+            }
           }
         }
       }catch(e){/* leg ids shown instead */}
@@ -3348,19 +3358,46 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     }
     return d.firstElementChild;
   }
+  function comboMarketsHtml(legs){
+    if(!legs.length) return '<div class="pos-hist-note">Individual markets unavailable for this combo.</div>';
+    const items = legs.slice().sort((a,b)=>(a.leg_index??0)-(b.leg_index??0)).map(l => {
+      const key = (l.leg_condition_id || "").toLowerCase();
+      const m = legMarketCache.get(key) || l.market || {};
+      const name = titleCache.get(key) || m.question || m.title || l.leg_condition_id || "Unknown market";
+      const eventSlug = m.events?.[0]?.slug || m.event?.slug || m.event?.event_slug;
+      const slug = m.slug;
+      const url = slug ? "https://polymarket.com/event/" + (eventSlug ? encodeURIComponent(eventSlug) + "/" : "") + encodeURIComponent(slug) : "";
+      return '<li><span class="badge neutral">'+esc(l.leg_outcome_label || "?")+'</span> '
+        + (url ? '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(name)+' ↗</a>'
+          : esc(name)+' <span class="muted">— link unavailable</span>') + '</li>';
+    }).join("");
+    return '<section class="combo-markets"><h4>COMBO MARKETS · '+legs.length+' legs</h4><ol>'+items+'</ol></section>';
+  }
+
   async function expandPosRow(tr, p){
     tr.classList.add("expanded");
     const td = posDetailTd(tr);
-    td.innerHTML = '<div class="pos-hist-note">Loading trade history…</div>';
+    td.innerHTML = (p.isCombo ? '<div class="combo-detail"><div class="pos-hist-note">Loading combo markets…</div></div>' : "")
+      + '<div class="history-detail"><div class="pos-hist-note">Loading trade history…</div></div>';
+    const history = td.querySelector(".history-detail");
+    const combo = td.querySelector(".combo-detail");
+    // Keep market lookup independent so slow/missing history never hides links.
+    const marketTask = combo ? (async () => {
+      try{
+        const legs = await fetchComboLegs(p);
+        if(combo.isConnected) combo.innerHTML = comboMarketsHtml(legs);
+      }catch(e){
+        if(combo.isConnected) combo.innerHTML = '<div class="pos-hist-note">Couldn’t load combo markets — collapse and re-open the row to retry.</div>';
+      }
+    })() : Promise.resolve();
     try{
       const rows = await fetchPosHistory(p);
-      if(!tr.isConnected) return; // the table re-rendered while we were fetching
-      td.innerHTML = posHistHtml(rows, p);
+      if(history.isConnected) history.innerHTML = posHistHtml(rows, p);
     }catch(e){
-      if(!tr.isConnected) return;
-      td.innerHTML = '<div class="pos-hist-note">Couldn’t load the trade history ('
+      if(history.isConnected) history.innerHTML = '<div class="pos-hist-note">Couldn’t load the trade history ('
         + esc(e.message) + ") — collapse and re-open the row to retry.</div>";
     }
+    await marketTask;
   }
   $("posBody").addEventListener("click", e => {
     const cp = e.target.closest(".copy-btn");
