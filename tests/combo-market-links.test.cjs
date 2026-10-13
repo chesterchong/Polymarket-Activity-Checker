@@ -7,7 +7,7 @@ const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
 function harness(extra = {}) {
   const c = vm.createContext({titleCache:new Map(), legMarketCache:new Map(),
     esc:s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;'), ...extra});
-  for(const name of ['comboMarketsHtml', 'fetchComboLegs']) {
+  for(const name of ['comboLegPresentation', 'comboMarketsHtml', 'fetchComboLegs', 'legsHtml', 'splitComboTitle', 'posTooltipHtml', 'showPosTooltipFor']) {
     vm.runInContext(html.match(new RegExp('^  (?:async )?function '+name+'\\([^]*?^  }','m'))[0], c);
   }
   return c;
@@ -43,4 +43,50 @@ test('orders legs, escapes names, encodes slugs and supports snapshot metadata',
   assert.match(result,/parent\/a%2Fb/);
   assert.match(result,/&lt;Yes>/);
   assert.doesNotMatch(result,/<script>/);
+});
+
+const statusLegs = [
+  {leg_index:0,leg_condition_id:'win-a',leg_status:'WON',leg_current_price:1,leg_outcome_label:'Yes'},
+  {leg_index:1,leg_condition_id:'win-b',leg_status:'RESOLVED_TRUE',leg_current_price:1,leg_outcome_label:'No'},
+  {leg_index:2,leg_condition_id:'open',leg_status:'OPEN',leg_current_price:0.5,leg_outcome_label:'Yes'}
+];
+test('expanded list and History tooltip show the same WON WON OPEN leg outcomes',()=>{
+  const c=harness({short:s=>s, posStatus:()=> 'history', POS_STATUS_LABEL:{history:'HISTORY'}});
+  const expanded=c.comboMarketsHtml(statusLegs);
+  const activity=c.legsHtml(statusLegs);
+  const position=c.posTooltipHtml({isCombo:true,isActivityOnly:true,legs:statusLegs});
+  for(const result of [expanded,activity,position]){
+    assert.equal((result.match(/✓ WON/g)||[]).length,2);
+    assert.equal((result.match(/OPEN/g)||[]).length,1);
+    assert.equal((result.match(/class="leg-won"/g)||[]).length,2);
+    assert.match(result,/0\.50/);
+  }
+  assert.match(position,/Current holdings and position results are unavailable/);
+});
+test('loss aliases are consistent and price alone never invents a settled status',()=>{
+  const c=harness();
+  for(const status of ['LOST','RESOLVED_FALSE','RESOLVED_LOSS']){
+    assert.equal(c.comboLegPresentation({leg_status:status,leg_current_price:0}).label,'✗ LOST');
+  }
+  assert.equal(c.comboLegPresentation({leg_current_price:1}).label,'UNKNOWN');
+  assert.equal(c.comboLegPresentation({leg_status:'OPEN',leg_current_price:0.5}).label,'OPEN');
+  assert.equal(c.comboLegPresentation({leg_current_price:'invalid'}).price,'');
+  assert.equal(c.comboLegPresentation({leg_current_price:0}).price,'0.00');
+});
+test('History hover resolves its legs and ignores late results after pointer leaves',async()=>{
+  let resolve;
+  const c=harness({short:s=>s,posStatus:()=> 'history',POS_STATUS_LABEL:{history:'HISTORY'},
+    ttToken:0, tooltip:{innerHTML:''},positionTooltip:()=>{},
+    posRendered:[{isCombo:true,isActivityOnly:true,title:'History combo'}]});
+  c.fetchComboLegs=()=>new Promise(r=>{resolve=r;});
+  const pending=c.showPosTooltipFor({dataset:{pi:'0'}},0,0);
+  resolve(statusLegs);
+  await pending;
+  assert.match(c.tooltip.innerHTML,/✓ WON/);
+  const stale=c.showPosTooltipFor({dataset:{pi:'0'}},0,0);
+  c.ttToken++;
+  c.tooltip.innerHTML='Another tooltip';
+  resolve(statusLegs);
+  await stale;
+  assert.equal(c.tooltip.innerHTML,'Another tooltip');
 });
