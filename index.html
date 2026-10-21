@@ -377,19 +377,22 @@ tr.pos-detail>td{display:table-cell !important; padding:0 !important; cursor:def
 tbody tr.pos-detail:hover{background:transparent;}
 .pos-hist{padding:10px 16px 14px 39px; background:var(--muted);}
 .pos-hist-note{color:var(--muted-foreground); font-size:12px; padding:10px 16px 10px 39px; background:var(--muted); white-space:normal;}
-.combo-markets{padding:14px 16px 10px 39px; background:var(--muted); white-space:normal;}
-.combo-markets h4{margin:0 0 10px; font-size:12px; color:var(--muted-foreground);}
-.combo-markets ol{margin:0; padding-left:20px;}
-.combo-markets li{padding:5px 0; font-size:13px; color:var(--foreground);}
-.combo-markets li.leg-won{color:var(--success);}
-.combo-markets li.leg-lost{color:var(--destructive);}
-.combo-markets a,.combo-markets a:visited{color:inherit; text-decoration:underline; text-underline-offset:3px;}
-.combo-markets a:hover{text-decoration-thickness:2px;}
-.combo-markets a:focus-visible{outline:2px solid currentColor; outline-offset:3px; border-radius:2px;}
-.combo-leg-meta{display:inline-block; margin-left:6px; font-size:12px; white-space:nowrap;}
+.combo-markets{padding:18px 24px 12px 39px; background:var(--muted); white-space:normal;}
+.combo-markets h4{margin:0 0 10px; font-size:11px; font-weight:600; letter-spacing:.08em; color:var(--muted-foreground);}
+.combo-markets ol{margin:0; padding:0; list-style:none; counter-reset:combo-leg;}
+.combo-markets li{display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:12px; padding:11px 0 11px 30px; position:relative; border-top:1px solid var(--border); color:var(--foreground); font-size:13px; line-height:1.5;}
+.combo-markets li::before{counter-increment:combo-leg; content:counter(combo-leg) "."; position:absolute; left:0; top:12px; color:var(--muted-foreground); font-size:12px; font-variant-numeric:tabular-nums;}
+.combo-leg-main{display:flex; align-items:baseline; gap:10px; min-width:0;}
+#posWrap tr.pos-detail .combo-markets a,#posWrap tr.pos-detail .combo-markets a:visited{color:var(--foreground); text-decoration:none; border-bottom:1px solid var(--muted-foreground); overflow-wrap:anywhere;}
+#posWrap tr.pos-detail .combo-markets a:hover{color:var(--foreground); border-bottom-color:currentColor; border-bottom-width:2px;}
+#posWrap tr.pos-detail .combo-markets a:focus-visible{outline:2px solid var(--foreground); outline-offset:3px; border-radius:2px;}
+.combo-leg-meta{font-size:11px; font-weight:600; letter-spacing:.02em; white-space:nowrap; color:var(--muted-foreground);}
+.combo-markets li.leg-won .combo-leg-meta{color:var(--success);}
+.combo-markets li.leg-lost .combo-leg-meta{color:var(--destructive);}
 .combo-markets .badge.won{background:var(--badge-buy-bg); color:var(--badge-buy-fg);}
 .combo-markets .badge.lost{background:var(--badge-sell-bg); color:var(--badge-sell-fg);}
-.combo-markets .badge{margin-right:6px;}
+.combo-markets .badge{flex-shrink:0;}
+@media(max-width:640px){.combo-markets{padding-right:16px;}.combo-markets li{grid-template-columns:1fr; gap:3px;}.combo-leg-meta{padding-left:0;}}
 .pos-hist table{width:auto; min-width:560px; font-size:12.5px;}
 .pos-hist th, .pos-hist td{display:table-cell !important; padding:5px 16px 5px 0; border-right:none; background:transparent;}
 .pos-hist th{position:static; font-size:10.5px;}
@@ -3394,9 +3397,9 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       const slug = m.slug;
       const url = slug ? "https://polymarket.com/event/" + (eventSlug ? encodeURIComponent(eventSlug) + "/" : "") + encodeURIComponent(slug) : "";
       const {cls, label, price} = comboLegPresentation(l);
-      return '<li class="leg-'+cls+'"><span class="badge '+cls+'">'+esc(l.leg_outcome_label || "?")+'</span> '
+      return '<li class="leg-'+cls+'"><div class="combo-leg-main"><span class="badge '+cls+'">'+esc(l.leg_outcome_label || "?")+'</span> '
         + (url ? '<a href="'+esc(url)+'" target="_blank" rel="noopener noreferrer">'+esc(name)+' ↗</a>'
-          : esc(name)+' <span class="muted">— link unavailable</span>')
+          : '<span>'+esc(name)+' <span class="muted">— link unavailable</span></span>')+'</div>'
         + '<span class="combo-leg-meta">'+(price ? price+' · ' : '')+esc(label)+'</span></li>';
     }).join("");
     return '<section class="combo-markets"><h4>COMBO MARKETS · '+legs.length+' legs</h4><ol>'+items+'</ol></section>';
