@@ -99,6 +99,14 @@ textarea::placeholder{color:var(--muted-foreground);}
   border-top:1px solid var(--border); background:var(--input-bg); padding:8px;
 }
 .toolbar-left{display:flex; align-items:center; gap:8px; flex-wrap:wrap;}
+.slot-controls{display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-left:auto;}
+.slot-controls .slot-number{position:relative; padding:0; width:clamp(24px, 3vw, 32px); font-variant-numeric:tabular-nums;}
+.slot-number.filled::after{content:""; position:absolute; bottom:3px; left:calc(50% - 2px); width:4px; height:4px; border-radius:50%; background:currentColor;}
+.slot-number:focus-visible{outline:2px solid currentColor; outline-offset:-4px;}
+.slot-controls .btn{border-radius:6px; height:32px; font-size:12px;}
+#slotEdit[aria-pressed="true"]{background:var(--primary);color:var(--primary-foreground);}
+.slot-message{padding:0 12px 8px; color:var(--muted-foreground); font-size:12px; background:var(--input-bg);}
+.slot-message:empty{display:none;}
 .toolbar-actions{display:flex; align-items:center; gap:8px; margin-left:auto;}
 select,.btn{
   height:32px; font-family:inherit; font-size:13px; border:1px solid var(--border);
@@ -570,6 +578,10 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
             <button type="button" class="seg-btn" data-v="" title="Complete history">All</button>
           </div>
         </div>
+        <div class="slot-controls" role="group" aria-label="Address save slots">
+          <div class="seg" id="addressSlot" role="group" aria-label="Select a save slot"></div>
+          <button type="button" class="btn" id="slotEdit" aria-pressed="false">Edit</button>
+        </div>
         <div class="toolbar-actions">
           <button type="button" class="btn btn-clear" id="clearAddressesBtn" title="Clear address field" disabled>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
@@ -578,6 +590,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
           <button type="button" class="btn btn-primary" id="submitBtn">Check activity</button>
         </div>
       </div>
+      <div id="slotMessage" class="slot-message" role="status"></div>
     </div>
 
     <div id="savedAddressStatus" role="status" style="font-size:12px; overflow-wrap:anywhere" hidden></div>
@@ -905,6 +918,112 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     return {valid, invalid};
   }
 
+  const slotPicker = $("addressSlot");
+  let selectedSlot = null;
+  let slotEditing = false;
+  const slotMessage = $("slotMessage");
+  let slotLoad = 0;
+  function clearSlotMessage(){
+    slotLoad++;
+    slotMessage.textContent = "";
+  }
+  const slotKey = number => "pmac_address_slot_" + number;
+  function readAddressSlot(number){
+    const raw = localStorage.getItem(slotKey(number));
+    if(raw === null) return null;
+    const slot = JSON.parse(raw);
+    const ranges = Array.from($("timeSeg").querySelectorAll("button"));
+    if(typeof slot?.addresses !== "string" || !ranges.some(b => b.dataset.v === slot.range))
+      throw new Error("Invalid saved slot");
+    const {valid, invalid} = parseAddresses(slot.addresses);
+    if(!valid.length || invalid.length) throw new Error("Invalid saved addresses");
+    return slot;
+  }
+  function refreshAddressSlots(){
+    for(const button of slotPicker.children){
+      let detail = "Empty", occupied = false;
+      try{
+        const slot = readAddressSlot(button.value);
+        if(slot){
+          const {valid} = parseAddresses(slot.addresses);
+          const first = valid[0];
+          detail = first.slice(0,6) + "…" + first.slice(-4) + (valid.length > 1 ? " +" + (valid.length-1) : "");
+          occupied = true;
+        }
+      }catch{ detail = "Unavailable"; }
+      const selected = button.value === selectedSlot;
+      button.title = (slotEditing ? "Save to slot " : "Load slot ") + button.value + " · " + detail;
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed", String(selected));
+      button.classList.toggle("on", selected);
+      button.classList.toggle("filled", occupied);
+      button.disabled = !slotEditing && !occupied;
+    }
+  }
+  for(let number = 1; number <= 10; number++){
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "seg-btn slot-number";
+    button.textContent = button.value = String(number);
+    button.addEventListener("click", () => {
+      if(slotEditing) saveAddressSlot(button.value);
+      else loadAddressSlot(button.value);
+    });
+    slotPicker.append(button);
+  }
+  refreshAddressSlots();
+  window.addEventListener("storage", e => {
+    if(!e.key || e.key.startsWith("pmac_address_slot_")) refreshAddressSlots();
+  });
+  function setSlotEditing(enabled){
+    slotEditing = enabled;
+    $("slotEdit").setAttribute("aria-pressed", String(enabled));
+    refreshAddressSlots();
+  }
+  $("slotEdit").addEventListener("click", () => {
+    clearSlotMessage();
+    setSlotEditing(!slotEditing);
+    slotMessage.textContent = slotEditing ? "Click a slot to save or replace its addresses and time range." : "";
+  });
+  function saveAddressSlot(number){
+    const input = $("addrInput");
+    const {valid, invalid} = parseAddresses(input.value);
+    if(!valid.length || invalid.length){
+      input.setAttribute("aria-invalid", "true");
+      slotMessage.textContent = "Enter valid wallet addresses before saving.";
+      input.focus();
+      return;
+    }
+    try{
+      localStorage.setItem(slotKey(number), JSON.stringify({addresses:input.value.trim(), range:timeWin}));
+      selectedSlot = number;
+      setSlotEditing(false);
+      slotMessage.textContent = "Saved to slot " + number + ".";
+    }catch{ slotMessage.textContent = "Could not save this slot in browser storage."; }
+  }
+  async function loadAddressSlot(number){
+    try{
+      const slot = readAddressSlot(number);
+      if(!slot) throw new Error("Empty slot");
+      $("addrInput").value = slot.addresses;
+      setTimeWin(slot.range);
+      $("addrInput").dispatchEvent(new Event("input", {bubbles:true}));
+      $("errorBox").textContent = "";
+      selectedSlot = number;
+      refreshAddressSlots();
+      const load = ++slotLoad;
+      const prefix = "Loaded slot " + number + ".";
+      slotMessage.textContent = prefix + " Looking up Polymarket profiles…";
+      const {valid} = parseAddresses(slot.addresses);
+      const labels = await Promise.all(valid.map(getPolymarketProfileLabel));
+      if(load === slotLoad) slotMessage.textContent = prefix + " " + labels.join(", ");
+    }catch{
+      clearSlotMessage();
+      refreshAddressSlots();
+      slotMessage.textContent = "Could not load this slot.";
+    }
+  }
+
   // Saved addresses change only when a valid list is explicitly saved.
   const SAVED_ADDRESSES_KEY = "pmac_saved_addresses";
   let savedAddressText = "";
@@ -972,29 +1091,31 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     $("savedAddressStatus").hidden = true;
     $("savedAddressStatus").textContent = "";
   }
+  async function getPolymarketProfileLabel(address){
+    try{
+      const query = new URLSearchParams({address});
+      const res = await fetchWithRetry("https://gamma-api.polymarket.com/public-profile?" + query, 1, 5000);
+      if(res.ok){
+        const profile = await res.json();
+        const name = profile?.displayUsernamePublic === false ? "" : profile?.name?.trim();
+        const label = name || profile?.pseudonym?.trim();
+        if(label) return label;
+      }
+    }catch(e){}
+    return short(address) + " (username unavailable)";
+  }
   async function showSavedAddressProfiles(addresses){
     const load = ++savedAddressLoad;
     const status = $("savedAddressStatus");
     status.hidden = false;
     status.textContent = "Loaded saved addresses. Looking up Polymarket profiles…";
-    const labels = await Promise.all(addresses.map(async address => {
-      try{
-        const query = new URLSearchParams({address});
-        const res = await fetchWithRetry("https://gamma-api.polymarket.com/public-profile?" + query, 1, 5000);
-        if(res.ok){
-          const profile = await res.json();
-          const name = profile?.displayUsernamePublic === false ? "" : profile?.name?.trim();
-          const label = name || profile?.pseudonym?.trim();
-          if(label) return label;
-        }
-      }catch(e){}
-      return short(address) + " (username unavailable)";
-    }));
+    const labels = await Promise.all(addresses.map(getPolymarketProfileLabel));
     if(load !== savedAddressLoad) return;
     status.textContent = "Loaded · " + labels.join(", ");
   }
   $("addrInput").addEventListener("input", () => {
     clearSavedAddressStatus();
+    clearSlotMessage();
     clearBookmarkFeedback();
     $("addrInput").removeAttribute("aria-invalid");
     renderSavedAddresses();
@@ -1003,6 +1124,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     const input = $("addrInput");
     input.value = "";
     clearSavedAddressStatus();
+    clearSlotMessage();
     input.removeAttribute("aria-invalid");
     clearBookmarkFeedback();
     $("errorBox").textContent = "";
@@ -1018,6 +1140,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     renderSavedAddresses();
+    clearSlotMessage();
     void showSavedAddressProfiles(parseAddresses(input.value).valid);
     return true;
   }
