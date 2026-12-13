@@ -14,12 +14,12 @@ const wallet = '0x' + 'a'.repeat(40);
 const legs = n => Array.from({length: n}, (_, leg_index) => ({leg_index, leg_condition_id: `leg-${leg_index}`}));
 const combo = (id, n, extra = {}) => ({isCombo: true, conditionId: id, proxyWallet: wallet,
   type: 'TRADE', side: 'BUY', timestamp: 150, title: `Combo ${id}`, ...(n == null ? {} : {legs: legs(n)}), ...extra});
-const response = (body, status = 200) => ({ok: status >= 200 && status < 300, status, json: async () => body});
+const response = (body, status = 200) => ({ok: status >= 200 && status < 300, status, json: async () => Array.isArray(body) ? {data: body, pagination: {has_more: false}} : body});
 const turn = () => new Promise(resolve => setImmediate(resolve));
 function harness({records = [], positions = [], fetch} = {}) {
   const elements = new Map(), calls = [];
   const c = vm.createContext({
-    URLSearchParams, allRecords: records, allPositions: positions, filteredRecords: [],
+    URLSearchParams, DATA_API: "https://data-api.polymarket.com/v2", allRecords: records, allPositions: positions, filteredRecords: [],
     comboLegFilter: '', comboLegCounts: new Map(), comboLegAttempts: new Set(),
     comboLegLoading: false, comboCache: new Map(), catFilter: new Set(['combo']),
     posRunSeq: 1, posRenderKey: 'old', marketFilter: null, sortDir: 'desc', searchByTx: false,
@@ -47,7 +47,7 @@ function harness({records = [], positions = [], fetch} = {}) {
     }
   });
   const names = ['comboLegCount', 'matchesComboLegCount', 'syncComboLegResults', 'updateComboLegFilter',
-    'loadComboLegCounts', 'fetchComboLegData', 'applySearch', 'basePositions', 'resetFilters'];
+    'loadComboLegCounts', 'fetchComboLegData', 'normalizeDataRow', 'readData', 'readPages', 'applySearch', 'basePositions', 'resetFilters'];
   vm.runInContext(names.map(productionFunction).join('\n'), c);
   return {c, calls};
 }
@@ -129,14 +129,14 @@ test('leg filtering composes with date, type, side, market and transaction filte
 
 test('combo metadata requires exact case-insensitive identity instead of accepting the first response row', async () => {
   const expected = legs(3);
-  const {c, calls} = harness({fetch: async () => response({activity: [
+  const {c, calls} = harness({fetch: async () => response([
     {combo_condition_id: 'unrelated', legs: legs(10)}, {combo_condition_id: 'TARGET', legs: expected}
-  ]})});
+  ])});
   const actual = await c.fetchComboLegData(combo('target'));
   assert.equal(actual, expected);
   assert.equal(c.comboLegCount(combo('target')), 3);
   assert.equal(c.comboLegCounts.has('unrelated'), false);
-  assert.equal(new URL(calls[0]).searchParams.get('market_id'), 'target');
+  assert.equal(new URL(calls[0]).searchParams.get('condition'), 'target');
   await c.fetchComboLegData(combo('target'));
   assert.equal(calls.length, 1, 'repeated trades reuse metadata');
 });
@@ -151,13 +151,13 @@ test('unrelated, empty, malformed and failed metadata responses remain unknown a
   }
 });
 
-test('unsupported targeted query can fall back to wallet activity but still requires exact identity', async () => {
-  const {c, calls} = harness({fetch: async url => new URL(url).searchParams.has('market_id')
+test('unsupported targeted query surfaces the Polymarket error and permits a retry', async () => {
+  const {c, calls} = harness({fetch: async url => new URL(url).searchParams.has('condition')
     ? response([], 400) : response([{combo_condition_id: 'target', legs_total: 4, legs: []}])});
-  await c.fetchComboLegData(combo('target'));
-  assert.equal(c.comboLegCount(combo('target')), 4);
+  await assert.rejects(c.fetchComboLegData(combo('target')), /HTTP 400/);
+  assert.equal(c.comboCache.has('target'), false);
+  await assert.rejects(c.fetchComboLegData(combo('target')), /HTTP 400/);
   assert.equal(calls.length, 2);
-  assert.equal(new URL(calls[1]).searchParams.has('market_id'), false);
 });
 
 test('concurrent requests for one combo share a request and preserve the resulting count', async () => {
@@ -176,7 +176,7 @@ test('background metadata loading is bounded to four requests and deduplicates r
   const {c, calls} = harness({records: records.concat(records), fetch: async url => {
     active++; peak = Math.max(peak, active);
     await turn(); active--;
-    return response([{combo_condition_id: new URL(url).searchParams.get('market_id'), legs: legs(2)}]);
+    return response([{combo_condition_id: new URL(url).searchParams.get('condition'), legs: legs(2)}]);
   }});
   const loading = c.loadComboLegCounts();
   assert.equal(c.comboLegLoading, true);
@@ -206,7 +206,7 @@ test('progressively arriving Activity combos receive counts while an earlier met
   const pending = new Map();
   const first = combo('first'), late = combo('late');
   const {c, calls} = harness({records: [first], fetch: url => new Promise(resolve => {
-    pending.set(new URL(url).searchParams.get('market_id'), resolve);
+    pending.set(new URL(url).searchParams.get('condition'), resolve);
   })});
   Object.assign(c, {
     positionGroupCache: null, renderSummary() {}, loadFeesFor() {}, showPositions() {}, showTable() {},

@@ -52,6 +52,7 @@ function harness(options = {}) {
   const elements = new Map();
   const context = vm.createContext({
     URL, URLSearchParams, AbortSignal,
+    DATA_API: "https://data-api.polymarket.com/v2",
     console: {warn: (...args) => events.push(['warn', ...args])},
     POS_MAX_PAGES: 4,
     LIVE_MS: 3000,
@@ -81,7 +82,25 @@ function harness(options = {}) {
     sleep: async () => {},
     fetch: async (url, init) => {
       calls.push({url: String(url), init});
-      return options.fetch ? options.fetch(String(url), init) : response([]);
+      const result = options.fetch ? await options.fetch(String(url), init) : response([]);
+      const request = new URL(url);
+      if (!result.ok || !request.pathname.startsWith('/v2/')) return result;
+      const rows = await result.json();
+      if (!Array.isArray(rows)) return result;
+      const data = rows.map(row => {
+        const wire = Object.fromEntries(Object.entries(row).map(([key, value]) =>
+          [key.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase()), value]));
+        wire.token_id = row.asset;
+        if (request.pathname === '/v2/positions') Object.assign(wire, {
+          current_size: row.size, current_price: row.curPrice, entry_cost_usdc: row.initialValue,
+          total_pnl: row.cashPnl, total_size: row.totalBought, last_event_at: row.timestamp,
+        });
+        return wire;
+      });
+      const limit = Number(request.searchParams.get('limit'));
+      const has_more = Boolean(limit && rows.length === limit);
+      const offset = Number(request.searchParams.get('cursor'));
+      return response({data, pagination: {has_more, next_cursor: has_more ? String(offset + limit) : null}});
     },
     $: id => {
       if (!elements.has(id)) elements.set(id, {
@@ -102,7 +121,7 @@ function harness(options = {}) {
     positionViewRows: () => context.allPositions,
     positionTradesFor: () => [],
   });
-  const names = ['fetchWithRetry', 'fetchCurrentPositions', 'positionSnapshotKey', 'rememberPositionChange', 'applyPositionMidpoint', 'refreshPositionHoldings', 'posStatus', 'pollLiveHoldings', 'pollLivePrices', 'flashPositionPrice'];
+  const names = ['fetchWithRetry', 'normalizeDataRow', 'readData', 'readPages', 'fetchCurrentPositions', 'positionSnapshotKey', 'rememberPositionChange', 'applyPositionMidpoint', 'refreshPositionHoldings', 'posStatus', 'pollLiveHoldings', 'pollLivePrices', 'flashPositionPrice'];
   vm.runInContext(['posKey', 'short', 'fmtNum', 'fmtUsd'].map(productionConstant).concat(names.map(productionFunction)).join('\n'), context, {filename: 'index.html extracted functions'});
   return {context, calls, events, elements};
 }
@@ -198,11 +217,11 @@ test('a response from an older search cannot overwrite the current search', asyn
   assert.equal(newSearchPosition.size, 42);
 });
 
-test('current holdings paginate sequentially, stop at a short page and bypass browser cache', async () => {
+test('current holdings paginate sequentially, stop when the API has no next cursor and bypass browser cache', async () => {
   const firstPage = Array.from({length: 500}, (_, i) => position({asset: String(i)}));
   const first = deferred();
   const {context, calls} = harness({fetch: (url) => {
-    const offset = Number(new URL(url).searchParams.get('offset'));
+    const offset = Number(new URL(url).searchParams.get('cursor'));
     return offset === 0 ? first.promise : response([position({asset: 'last'})]);
   }});
   const pending = context.fetchCurrentPositions(WALLET_A);
@@ -212,18 +231,18 @@ test('current holdings paginate sequentially, stop at a short page and bypass br
   assert.equal(calls.length, 2);
   assert.equal(result.out.length, 501);
   assert.equal(result.truncated, false);
-  assert.deepEqual(calls.map(c => new URL(c.url).searchParams.get('offset')), ['0', '500']);
+  assert.deepEqual(calls.map(c => new URL(c.url).searchParams.get('cursor')), [null, '500']);
   for (const call of calls) {
     assert.equal(call.init.cache, 'no-store');
     assert.ok(call.init.signal);
-    assert.equal(new URL(call.url).pathname, '/positions');
+    assert.equal(new URL(call.url).pathname, '/v2/positions');
     assert.equal(new URL(call.url).searchParams.get('user'), WALLET_A);
   }
 });
 
 test('a live tick discovers the first holding and fetches its midpoint after the holdings snapshot', async () => {
   const {context, calls, events} = harness({positions: [], fetch: async url => {
-    if (new URL(url).pathname === '/positions') {
+    if (new URL(url).pathname === '/v2/positions') {
       return response([position({size: 1000, avgPrice: 0.7, initialValue: 700, currentValue: 605, cashPnl: -95})]);
     }
     return response({'nrg-token': '0.61'});
@@ -231,7 +250,7 @@ test('a live tick discovers the first holding and fetches its midpoint after the
   await context.pollLiveHoldings();
   await context.pollLivePrices();
   assert.equal(calls.length, 2);
-  assert.equal(new URL(calls[0].url).pathname, '/positions');
+  assert.equal(new URL(calls[0].url).pathname, '/v2/positions');
   assert.equal(new URL(calls[1].url).pathname, '/midpoints');
   assert.equal(context.allPositions.length, 1);
   assert.equal(context.allPositions[0].size, 1000);
@@ -264,7 +283,7 @@ test('hidden, inactive, busy and not-yet-due ticks make no requests', async t =>
 test('the visible shares, average and cost cells refresh even when the midpoint is unchanged and columns are reordered', async () => {
   const original = position();
   const fresh = position({size: 1000, avgPrice: 0.7, initialValue: 700, currentValue: 605, cashPnl: -95});
-  const {context} = harness({positions: [original], fetch: async url => response(new URL(url).pathname === '/positions' ? [fresh] : {'nrg-token': '0.605'})});
+  const {context} = harness({positions: [original], fetch: async url => response(new URL(url).pathname === '/v2/positions' ? [fresh] : {'nrg-token': '0.605'})});
   context.posCols = {order: [4, 8, 6, 3, 5, 7, 0, 1, 2, 9]};
   context.posRendered = [original];
   const cells = context.posCols.order.map(() => ({innerHTML: '', classList: {toggle() {}, remove() {}}}));
@@ -286,7 +305,7 @@ test('a failed midpoint request still applies fresh holdings and reports an unav
   const original = position();
   const fresh = position({size: 1000, avgPrice: 0.7, initialValue: 700, currentValue: 605, cashPnl: -95});
   const {context, events} = harness({positions: [original], fetch: async url => (
-    new URL(url).pathname === '/positions' ? response([fresh]) : response({}, 503)
+    new URL(url).pathname === '/v2/positions' ? response([fresh]) : response({}, 503)
   )});
   await context.pollLiveHoldings();
   await context.pollLivePrices();
@@ -302,7 +321,7 @@ test('a failed midpoint request still applies fresh holdings and reports an unav
 test('a failed holdings request keeps the previous wallet and marks its holdings stale', async () => {
   const original = position();
   const {context} = harness({positions: [original], fetch: async url => (
-    new URL(url).pathname === '/positions' ? response({}, 503) : response({'nrg-token': '0.605'})
+    new URL(url).pathname === '/v2/positions' ? response({}, 503) : response({'nrg-token': '0.605'})
   )});
   await context.pollLiveHoldings();
   assert.equal(context.allPositions[0], original);
@@ -345,7 +364,7 @@ test('one-second quotes continue during slow holdings sync, which preserves the 
   const gate = deferred();
   const original = position();
   const {context, calls} = harness({positions: [original], fetch: async url =>
-    new URL(url).pathname === '/positions' ? gate.promise : response({'nrg-token': '0.62'})});
+    new URL(url).pathname === '/v2/positions' ? gate.promise : response({'nrg-token': '0.62'})});
   const pending = context.pollLiveHoldings();
   assert.equal(context.liveBusy, true);
   await context.pollLivePrices();

@@ -41,6 +41,7 @@ function harness(options = {}) {
   const calls = [];
   const context = vm.createContext({
     URL, URLSearchParams, AbortSignal,
+    DATA_API: "https://data-api.polymarket.com/v2",
     allRecords: options.records || [],
     allPositions: options.positions || [],
     currentWallets: options.wallets || [WALLET_A],
@@ -62,7 +63,25 @@ function harness(options = {}) {
     sleep: async () => {},
     fetch: async (url, init) => {
       calls.push({url: String(url), init});
-      return options.fetch ? options.fetch(String(url), init) : response([]);
+      const result = options.fetch ? await options.fetch(String(url), init) : response([]);
+      const request = new URL(url);
+      if (!result.ok || !request.pathname.startsWith('/v2/')) return result;
+      const rows = await result.json();
+      if (!Array.isArray(rows)) return result;
+      const data = rows.map(row => {
+        const wire = Object.fromEntries(Object.entries(row).map(([key, value]) =>
+          [key.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase()), value]));
+        wire.token_id = row.asset;
+        if (request.pathname === '/v2/positions') Object.assign(wire, {
+          current_size: row.size, current_price: row.curPrice, entry_cost_usdc: row.initialValue,
+          total_pnl: row.cashPnl, total_size: row.totalBought, last_event_at: row.timestamp,
+        });
+        return wire;
+      });
+      const limit = Number(request.searchParams.get('limit'));
+      const has_more = Boolean(limit && rows.length === limit);
+      const offset = Number(request.searchParams.get('cursor'));
+      return response({data, pagination: {has_more, next_cursor: has_more ? String(offset + limit) : null}});
     },
     $: id => {
       if (!elements.has(id)) elements.set(id, {
@@ -73,7 +92,7 @@ function harness(options = {}) {
       return elements.get(id);
     },
   });
-  const names = ['comboLegCount', 'matchesComboLegCount', 'zonedMidnight', 'zonedDayBound', 'dateBound', 'transactionMatches', 'positionGroupKey', 'positionOutcomeKey', 'positionActivityGroups', 'positionGroupFor', 'positionTradesFor', 'positionViewRows', 'searchPositions', 'basePositions', 'visiblePositions', 'sortPositionsByMarketTime', 'posStatus', 'positionStatusGroup', 'matchesPositionStatus', 'fetchWithRetry', 'fetchClosedPositions', 'fetchMissingClosedPositions', 'mapClosedPosition', 'computeFeeFor', 'feeUnavailable', 'positionFeeEstimate', 'positionFeeText', 'positionsCsv'];
+  const names = ['comboLegCount', 'matchesComboLegCount', 'zonedMidnight', 'zonedDayBound', 'dateBound', 'transactionMatches', 'positionGroupKey', 'positionOutcomeKey', 'positionActivityGroups', 'positionGroupFor', 'positionTradesFor', 'positionViewRows', 'searchPositions', 'basePositions', 'visiblePositions', 'sortPositionsByMarketTime', 'posStatus', 'positionStatusGroup', 'matchesPositionStatus', 'fetchWithRetry', 'normalizeDataRow', 'readData', 'readPages', 'fetchClosedPositions', 'fetchMissingClosedPositions', 'mapClosedPosition', 'computeFeeFor', 'feeUnavailable', 'positionFeeEstimate', 'positionFeeText', 'positionsCsv'];
   const constants = [html.match(/^  const fmtUsd = .+$/m)[0], html.match(/^  const csvCell = [^]*?^  };/m)[0]];
   vm.runInContext(constants.concat(names.map(productionFunction)).join('\n'), context, {filename: 'index.html extracted position window functions'});
   return {context, elements, calls};
@@ -212,11 +231,11 @@ test('progressively arriving trade groups refresh the positions view with an unc
   assert.equal(valuesRefreshes, 2, 'new trade groups also refresh the Values panel');
 });
 
-test('closed snapshots use sequential 50-row timestamp pages, stop on a short page and deduplicate overlap', async () => {
+test('closed snapshots use sequential 50-row timestamp pages, stop when the cursor ends and deduplicate overlap', async () => {
   const firstPage = Array.from({length: 50}, (_, i) => position({asset: `closed-${i}`, conditionId: `closed-${i}`, timestamp: 1000 - i, totalBought: 20, realizedPnl: 4}));
   let resolveFirst;
   const first = new Promise(resolve => { resolveFirst = resolve; });
-  const {context, calls} = harness({fetch: url => Number(new URL(url).searchParams.get('offset')) === 0
+  const {context, calls} = harness({fetch: url => Number(new URL(url).searchParams.get('cursor')) === 0
     ? first : response([firstPage[49], position({asset: 'closed-last', timestamp: 950, totalBought: 30})])});
   const pending = context.fetchClosedPositions(WALLET_A);
   assert.equal(calls.length, 1);
@@ -228,13 +247,13 @@ test('closed snapshots use sequential 50-row timestamp pages, stop on a short pa
   assert.equal(result.rows[0].isClosed, true);
   assert.equal(result.rows[0].size, 20);
   assert.equal(result.rows[0].cashPnl, 4);
-  assert.deepEqual(calls.map(c => new URL(c.url).searchParams.get('offset')), ['0', '50']);
+  assert.deepEqual(calls.map(c => new URL(c.url).searchParams.get('cursor')), [null, '50']);
   for (const call of calls) {
     const url = new URL(call.url);
-    assert.equal(url.pathname, '/closed-positions');
+    assert.equal(url.pathname, '/v2/positions');
     assert.equal(url.searchParams.get('limit'), '50');
-    assert.equal(url.searchParams.get('sortBy'), 'TIMESTAMP');
-    assert.equal(url.searchParams.get('sortDirection'), 'DESC');
+    assert.equal(url.searchParams.get('sort_by'), 'TIMESTAMP');
+    assert.equal(url.searchParams.get('sort_direction'), 'DESC');
     assert.equal(call.init.cache, 'no-store');
   }
 });
@@ -245,14 +264,14 @@ test('closed paging stops below the committed start but includes an exactly matc
   const result = await older.context.fetchClosedPositions(WALLET_A);
   assert.equal(older.calls.length, 1);
   assert.equal(result.truncated, false);
-  const boundary = harness({params: {start: '951'}, fetch: async url => response(Number(new URL(url).searchParams.get('offset')) === 0 ? page : [])});
+  const boundary = harness({params: {start: '951'}, fetch: async url => response(Number(new URL(url).searchParams.get('cursor')) === 0 ? page : [])});
   await boundary.context.fetchClosedPositions(WALLET_A);
   assert.equal(boundary.calls.length, 2, 'timestamps at the inclusive start must not stop pagination early');
 });
 
 test('closed paging reports truncation when all allowed pages are full', async () => {
   const {context, calls} = harness({fetch: async url => {
-    const offset = Number(new URL(url).searchParams.get('offset'));
+    const offset = Number(new URL(url).searchParams.get('cursor'));
     return response(Array.from({length: 50}, (_, i) => position({asset: `closed-${offset + i}`, timestamp: 10000 - offset - i})));
   }});
   const result = await context.fetchClosedPositions(WALLET_A);
@@ -268,16 +287,16 @@ test('targeted closed history sends the official market CSV filter on every page
     totalBought: 10, realizedPnl: 2
   }));
   const {context, calls} = harness({fetch: async url => response(
-    new URL(url).searchParams.get('offset') === '0' ? firstPage : [])});
+    new URL(url).searchParams.get('cursor') === null ? firstPage : [])});
   const result = await context.fetchClosedPositions(WALLET_A, ids);
   assert.equal(result.rows.length, 50);
   assert.equal(calls.length, 2);
   for (const call of calls) {
     const url = new URL(call.url);
-    assert.equal(url.searchParams.get('market'), ids.join(','));
+    assert.equal(url.searchParams.get('condition'), ids.join(','));
     assert.equal(url.searchParams.get('user'), WALLET_A);
     assert.equal(url.searchParams.get('limit'), '50');
-    assert.equal(url.searchParams.get('sortBy'), 'TIMESTAMP');
+    assert.equal(url.searchParams.get('sort_by'), 'TIMESTAMP');
   }
 });
 
@@ -287,7 +306,7 @@ test('targeted history recovers a sold snapshot omitted by the general list and 
   const authoritative = position({conditionId: market, totalBought: 1000, avgPrice: 0.61,
     realizedPnl: 17.13, timestamp: 170});
   const {context, calls} = harness({records, params: {start: '100'}, fetch: async url => {
-    const target = new URL(url).searchParams.get('market');
+    const target = new URL(url).searchParams.get('condition');
     return response(target === market ? [authoritative] : []);
   }});
   Object.assign(context, {posRunSeq: 1, posTruncated: false});
@@ -296,7 +315,7 @@ test('targeted history recovers a sold snapshot omitted by the general list and 
   const result = await context.refreshPositionHistory(1);
   assert.equal(result.changed, true);
   assert.equal(result.failed, false);
-  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get('market')), [null, market]);
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get('condition')), [null, market]);
   context.posStatusFilter = new Set(['close']);
   const rows = context.visiblePositions();
   assert.equal(rows.length, 1);
@@ -311,7 +330,7 @@ test('targeted history recovers a sold snapshot omitted by the general list and 
 test('a failed general query still merges successful targeted history with a partial notice', async () => {
   const market = '0x' + 'a'.repeat(64);
   const {context, calls} = harness({records: [trade({conditionId: market})], fetch: async url =>
-    new URL(url).searchParams.has('market')
+    new URL(url).searchParams.has('condition')
       ? response([position({conditionId: market, totalBought: 25, realizedPnl: -3})])
       : response({}, 503)});
   Object.assign(context, {posRunSeq: 1, posTruncated: false});
@@ -319,7 +338,7 @@ test('a failed general query still merges successful targeted history with a par
   const result = await context.refreshPositionHistory(1);
   assert.equal(result.changed, true);
   assert.equal(result.failed, true);
-  assert.ok(calls.some(call => new URL(call.url).searchParams.get('market') === market));
+  assert.ok(calls.some(call => new URL(call.url).searchParams.get('condition') === market));
   context.posStatusFilter = new Set(['close']);
   const rows = context.visiblePositions();
   assert.equal(rows.length, 1);
@@ -333,7 +352,7 @@ test('a targeted history response from an older search cannot overwrite the curr
   const requested = new Promise(resolve => { targetStarted = resolve; });
   const target = new Promise(resolve => { releaseTarget = resolve; });
   const {context} = harness({records: [trade({conditionId: market})], fetch: url => {
-    if (new URL(url).searchParams.has('market')) { targetStarted(); return target; }
+    if (new URL(url).searchParams.has('condition')) { targetStarted(); return target; }
     return response([]);
   }});
   Object.assign(context, {posRunSeq: 1, posTruncated: false});
@@ -363,7 +382,7 @@ test('targeted recovery keeps known open aliases and fetches only the missing ou
   ])});
   const result = await context.fetchMissingClosedPositions(WALLET_A, [known]);
   assert.equal(calls.length, 1);
-  assert.equal(new URL(calls[0].url).searchParams.get('market'), market);
+  assert.equal(new URL(calls[0].url).searchParams.get('condition'), market);
   assert.equal(result.rows.length, 1);
   assert.equal(result.rows[0].outcome, 'No');
   assert.equal(result.rows[0].cashPnl, -4);
@@ -400,12 +419,12 @@ test('missing-market recovery batches condition IDs without duplicates and merge
   }));
   records.push(trade({asset: 'extra-outcome', conditionId: market(1), outcome: 'No'}));
   const {context, calls} = harness({records, fetch: async url => {
-    const ids = new URL(url).searchParams.get('market').split(',');
+    const ids = new URL(url).searchParams.get('condition').split(',');
     return response(ids.map(id => position({asset: 'closed-' + id, conditionId: id,
       outcome: 'Yes', totalBought: 10, realizedPnl: 1})));
   }});
   const result = await context.fetchMissingClosedPositions(WALLET_A, []);
-  const batches = calls.map(call => new URL(call.url).searchParams.get('market').split(','));
+  const batches = calls.map(call => new URL(call.url).searchParams.get('condition').split(','));
   assert.equal(batches.length, 2);
   assert.deepEqual(batches.map(batch => batch.length), [20, 3]);
   assert.equal(new Set(batches.flat()).size, 23);
@@ -476,7 +495,7 @@ test('new live activity adds a missing market and its fees once, and an older se
   const {context} = harness({params: {start: '100'}, fetch: async () => payload});
   Object.assign(context, {
     fetching: false, posRunSeq: 1, liveActivityCheckedAt: 150,
-    API: 'https://data-api.polymarket.com/activity', posHistCache: new Map(),
+    posHistCache: new Map(),
     filteredRecords: [], posRenderKey: 'old-render',
     posKey: p => `${p.proxyWallet}|${p.conditionId}`,
     applySearch() {}, renderSummary() {}, loadFeesFor() {},
@@ -547,7 +566,7 @@ test('a recovered history snapshot rerenders without new holdings or activity an
   vm.runInContext(['refreshPositionHistory', 'pollLiveHoldings'].map(productionFunction).join('\n'), context);
   await context.pollLiveHoldings();
   assert.equal(calls.length, 1);
-  assert.equal(new URL(calls[0].url).pathname, '/closed-positions');
+  assert.equal(new URL(calls[0].url).pathname, '/v2/positions');
   assert.equal(renders, 1, 'a history-only change must refresh the visible table');
   assert.equal(context.posRendered.length, 1);
   assert.equal(context.posStatus(context.posRendered[0]), 'redeemed');

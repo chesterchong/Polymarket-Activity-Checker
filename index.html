@@ -777,9 +777,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
 (function(){
   "use strict";
   const $ = id => document.getElementById(id);
-  const API = "https://data-api.polymarket.com/activity";
-  const PAGE_SIZE = 500;
-  const MAX_PAGES_PER_WALLET = 11; // API rejects offset > 5000; after 11 pages we restart the window with an end= time cursor
+  const DATA_API = "https://data-api.polymarket.com/v2";
   const MAX_RECORDS_PER_WALLET = 50000; // absolute safety cap across all cursor windows
   let pageSize = 100;
 
@@ -1174,71 +1172,61 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       }
     }
   }
-  // The API rejects offset > 5000, so one offset run only covers the most recent
-  // ~5,500 records. All 11 offset pages of a window are fired concurrently (the
-  // empty tail pages of a small wallet return [] near-instantly, and 429s back
-  // off inside fetchWithRetry). To go deeper we start the next window with end=
-  // set to the oldest timestamp fetched so far (end is inclusive, so the boundary
-  // page overlaps — the seen-set dedupes it) until the feed is exhausted.
-  // onChunk (optional) receives each window's new records as soon as it lands,
-  // so results can render while deeper windows are still fetching.
+  function normalizeDataRow(path, row){
+    if(path.endsWith("/combos")) return {...row, shares_balance:row.current_size,
+      user_address:row.proxy_wallet, side:row.outcome_label?.toUpperCase(), tx_hash:row.transaction_hash};
+    const mapped = {};
+    for(const [key, value] of Object.entries(row)){
+      mapped[key.replace(/_([a-z])/g, (_, c) => c.toUpperCase())] = value;
+    }
+    mapped.asset = row.token_id;
+    if(path === "positions") Object.assign(mapped, {size:row.current_size, curPrice:row.current_price,
+      initialValue:row.entry_cost_usdc, cashPnl:row.total_pnl, totalBought:row.total_size, timestamp:row.last_event_at});
+    return mapped;
+  }
+  async function readData(path, params){
+    const res = await fetchWithRetry(DATA_API + "/" + path + "?" + new URLSearchParams(params), 3, 15000, {cache:"no-store"});
+    if(!res.ok){
+      const detail = await res.json().catch(() => null);
+      throw new Error("Polymarket " + path + " (HTTP " + res.status + ")" + (detail?.error ? ": " + detail.error : ""));
+    }
+    return res.json();
+  }
+  async function readPages(path, params, maxPages, onPage){
+    const out = [], seen = new Set();
+    let cursor;
+    for(let page = 1; page <= maxPages; page++){
+      const body = await readData(path, cursor ? {...params, cursor} : params);
+      if(!Array.isArray(body.data) || !body.pagination) throw new Error("Invalid Polymarket " + path + " page");
+      const rows = body.data.map(row => normalizeDataRow(path, row));
+      out.push(...rows);
+      const stop = onPage?.(rows, page, out.length);
+      cursor = body.pagination.next_cursor;
+      if(stop || (!cursor && !body.pagination.has_more)) return {out, truncated:false};
+      if(!cursor || seen.has(cursor)) throw new Error("Invalid Polymarket pagination cursor");
+      seen.add(cursor);
+    }
+    return {out, truncated:true};
+  }
   async function fetchWallet(addr, params, onPage, onChunk){
-    const out = [];
-    const seen = new Set();
-    let endCursor = params.end ? Number(params.end) : null;
-    let totalPages = 0;
-    for(;;){
-      const base = {user:addr, limit:String(PAGE_SIZE), ...params};
-      if(endCursor) base.end = String(endCursor);
-      // all pages fire concurrently; failures resolve to {__err} so no page is an
-      // unhandled rejection while results are consumed strictly in page order
-      const pages = Array.from({length: MAX_PAGES_PER_WALLET}, (_, p) =>
-        fetchWithRetry(API + "?" + new URLSearchParams({...base, offset:String(p*PAGE_SIZE)}).toString())
-          .then(async res => {
-            if(!res.ok){
-              let msg = "HTTP " + res.status;
-              try{ const j = await res.json(); if(j && j.error) msg += ": " + j.error; }catch(e){}
-              throw new Error(msg);
-            }
-            return res.json();
-          })
-          .catch(e => ({__err: (e && e.message) || "request failed"})));
-      // consume in page order; a failed page invalidates everything after it.
-      // The first page renders as soon as it lands — that IS the first paint,
-      // instead of waiting for the whole burst's slowest page.
-      let windowDone = false, failed = null;
-      const added = [];
-      for(let pi = 0; pi < pages.length; pi++){
-        const rows = await pages[pi];
-        if(rows && rows.__err){ failed = rows.__err; break; }
-        totalPages++;
-        if(Array.isArray(rows)){
-          for(const r of rows){
-            const k = (r.transactionHash||"") + ":" + r.type + ":" + (r.asset||"") + ":" + (r.timestamp||0) + ":" + (r.size||0) + ":" + (r.price||0);
-            if(seen.has(k)) continue;
-            seen.add(k);
-            out.push(r); added.push(r);
-          }
-        }
-        onPage(addr, totalPages, out.length);
-        if(pi === 0 && added.length && onChunk) onChunk(added.splice(0));
-        if(!Array.isArray(rows) || rows.length < PAGE_SIZE){ windowDone = true; break; }
-      }
-      onPage(addr, totalPages, out.length);
-      if(added.length && onChunk) onChunk(added.splice(0));
-      if(failed){
-        if(!out.length) throw new Error(failed);
-        // mid-pagination failure: keep what we have, note it
-        return {records:out, truncated:true, reason:failed};
-      }
-      if(windowDone) return {records:out, truncated:false};
-      if(out.length >= MAX_RECORDS_PER_WALLET)
-        return {records:out, truncated:true, reason:"stopped after " + out.length.toLocaleString() + " records — narrow the time range to see older ones"};
-      const oldest = out.reduce((m,r)=>Math.min(m, r.timestamp||m), Infinity);
-      // stall guard: >5,500 records sharing one timestamp would loop forever
-      if(!isFinite(oldest) || (endCursor !== null && oldest >= endCursor))
-        return {records:out, truncated:true, reason:"could not page past " + fmtTime(oldest) + " — narrow the time range to see older records"};
-      endCursor = oldest;
+    const records = [], seen = new Set();
+    try{
+      const result = await readPages("activity", {user:addr, limit:500, ...params}, MAX_RECORDS_PER_WALLET / 500,
+        (rows, page) => {
+          const added = rows.filter(row => {
+            const key = activityRecordKey(row);
+            if(seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          });
+          records.push(...added);
+          onPage(addr, page, records.length);
+          if(added.length) onChunk?.(added);
+        });
+      return {records, truncated:result.truncated, reason:"record limit reached"};
+    }catch(error){
+      if(!records.length) throw error;
+      return {records, truncated:true, reason:error.message};
     }
   }
 
@@ -1452,21 +1440,18 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
   }
   async function fetchPnl(addr, win){
     const plan = pnlPlan(win);
-    const res = await fetchWithRetry("https://user-pnl-api.polymarket.com/user-pnl?"
-      + new URLSearchParams({user_address: addr, interval: plan.interval, fidelity: plan.fidelity}), 3, 15000);
-    if(!res.ok) throw new Error("HTTP " + res.status);
-    let series = await res.json();
-    // the API sometimes 200s with {"error":"context deadline exceeded"} — that's
-    // a failure to retry, not a $0.00 PnL
-    if(series && !Array.isArray(series) && series.error) throw new Error(series.error);
-    if(!Array.isArray(series) || !series.length) return 0;
+    const {data} = await readData("user-pnl", {user:addr, interval:plan.interval, fidelity:plan.fidelity});
+    if(!Array.isArray(data?.points)) throw new Error("Invalid Polymarket PnL series");
+    let series = data.points.map(pt => ({t:pt.timestamp, p:pt.economic_pnl}));
+    if(!series.length) return 0;
     if(plan.sliceStart){
       const cutoff = Math.floor(Date.now()/1000) - Number(win);
       const sliced = series.filter(pt => pt.t >= cutoff);
       // if the account is younger than the window, keep the full series
       series = sliced.length ? sliced : series;
     }
-    return (series[series.length-1].p || 0) - (plan.interval === "max" && !plan.sliceStart ? 0 : (series[0].p || 0));
+    if(series.at(-1).p == null || ((plan.interval !== "max" || plan.sliceStart) && series[0].p == null)) throw new Error("PnL unavailable");
+    return series.at(-1).p - (plan.interval === "max" && !plan.sliceStart ? 0 : (series[0].p || 0));
   }
   function renderPnl(total){
     const el = $("stPnl");
@@ -1600,12 +1585,10 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
           if(snapshot.kind === "logs") return {...snapshot, upgrade: chainP};
           return {kind:"pending", chainP, logsP};
         })();
-        // rebates are sparse but pay out daily — the offset-capped main feed can miss
+        // rebates are sparse but pay out daily — the capped main feed can miss
         // them on hyper-active wallets, so fetch them explicitly and merge (deduped)
         const rebatesP = Promise.all(["TAKER_REBATE","MAKER_REBATE"].map(rt =>
-          fetchWithRetry(API + "?" + new URLSearchParams({user:addr, limit:"500", offset:"0", type:rt, ...params}).toString(), 3, 15000)
-            .then(res => res.ok ? res.json() : [])
-            .then(rows => Array.isArray(rows) ? rows : [])
+          readPages("activity", {user:addr, limit:500, type:rt, ...params}, 1).then(r => r.out)
             .catch(() => [])
         )).then(parts => parts.flat());
         fetchWalletMeta(addr).then(renderWalletTags);
@@ -2270,26 +2253,18 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     return rows;
   }
   async function fetchClosedPositions(addr, markets = []){
-    const out = [], seen = new Set();
-    for(let page = 0; page < POS_CLOSED_MAX_PAGES; page++){
-      const url = "https://data-api.polymarket.com/closed-positions?" + new URLSearchParams({
-        user:addr, limit:"50", offset:String(page*50), sortBy:"TIMESTAMP", sortDirection:"DESC",
-        ...(markets.length ? {market:markets.join(",")} : {})
-      });
-      const res = await fetchWithRetry(url, 2, 15000, {cache:"no-store"});
-      if(!res.ok) throw new Error("HTTP " + res.status);
-      const rows = await res.json();
-      if(!Array.isArray(rows)) throw new Error("Invalid closed positions response");
-      for(const raw of rows){
-        const p = {...raw, proxyWallet:addr}, key = positionGroupKey(p);
-        if(!seen.has(key)){ seen.add(key); out.push(mapClosedPosition(p)); }
-      }
-      if(rows.length < 50) return {rows:out, truncated:false};
-      // Sorted close timestamps older than the search cannot match newer trades.
-      const oldest = rows[rows.length-1]?.timestamp;
-      if(Number(lastParams.start) > 1 && oldest != null && Number(oldest) < Number(lastParams.start)) return {rows:out, truncated:false};
+    const params = {user:addr, status:"CLOSED", sort_by:"TIMESTAMP", sort_direction:"DESC", limit:50};
+    if(markets.length) params.condition = markets.join(",");
+    const result = await readPages("positions", params, POS_CLOSED_MAX_PAGES, rows => {
+      const oldest = rows.at(-1)?.timestamp;
+      return oldest != null && Number(oldest) < Number(lastParams.start);
+    });
+    const unique = new Map();
+    for(const row of result.out){
+      const key = positionGroupKey(row);
+      if(!unique.has(key)) unique.set(key, mapClosedPosition(row));
     }
-    return {rows:out, truncated:true};
+    return {rows:[...unique.values()], truncated:result.truncated};
   }
   async function fetchMissingClosedPositions(addr, knownRows){
     // The wallet-wide closed feed can lag behind its market-specific queries.
@@ -2376,21 +2351,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       redeemable: false};
   }
   async function fetchCurrentPositions(addr){
-    const out = [];
-    // Only request another page when needed: this runs every live tick, including
-    // for empty wallets so their first purchase can appear without a new search.
-    for(let page = 0; page < POS_MAX_PAGES; page++){
-      const url = "https://data-api.polymarket.com/positions?" + new URLSearchParams({
-        user:addr, limit:"500", offset:String(page*500), sizeThreshold:"0", includeArchived:"true"
-      });
-      const res = await fetchWithRetry(url, 2, 8000, {cache:"no-store"});
-      if(!res.ok) throw new Error("HTTP " + res.status);
-      const rows = await res.json();
-      if(!Array.isArray(rows)) throw new Error("Invalid positions response");
-      out.push(...rows.map(p => ({...p, proxyWallet:addr})));
-      if(rows.length < 500) return {out, truncated:false};
-    }
-    return {out, truncated:true};
+    return readPages("positions", {user:addr, limit:500, filter_amount:0, include_archived:true}, POS_MAX_PAGES);
   }
   async function loadPositions(){
     const myRun = ++posRunSeq; // a newer run() or reload invalidates this fetch
@@ -2404,38 +2365,13 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     // per-wallet errors keep the other wallets' positions instead of failing the lot
     const results = await Promise.all(currentWallets.map(async addr => {
       try{
-        // both endpoints paginate by known offsets, so all pages fire at once and
-        // results are consumed in order — one round-trip instead of a chain
-        const pagedFetch = async (urlFor, extract) => {
-          const reqs = Array.from({length: POS_MAX_PAGES}, (_, page) =>
-            fetchWithRetry(urlFor(page), 3, 15000)
-              .then(async res => { if(!res.ok) throw new Error("HTTP " + res.status); return extract(await res.json()); })
-              .catch(e => ({__err: e})));
-          const out = [];
-          let truncated = false;
-          for(let page = 0; page < reqs.length; page++){
-            const rows = await reqs[page];
-            if(rows && rows.__err) throw rows.__err;
-            if(!Array.isArray(rows)) break;
-            out.push(...rows);
-            if(rows.length < 500) break;
-            if(page === POS_MAX_PAGES - 1) truncated = true;
-          }
-          return {out, truncated};
-        };
         const singlesP = fetchCurrentPositions(addr);
-        // the combos endpoint defaults to 20 rows — paginate it like the singles,
-        // or open combos beyond the first page silently vanish
-        const combosP = pagedFetch(
-          page => "https://data-api.polymarket.com/v1/positions/combos?" + new URLSearchParams({user:addr, limit:"500", offset:String(page*500)}).toString(),
-          j => Array.isArray(j.combos) ? j.combos : [])
+        const combosP = readPages("positions/combos", {user:addr, limit:500}, POS_MAX_PAGES)
           .then(r => ({rows: r.out.filter(c => (Number(c.shares_balance) || 0) > 0).map(mapComboPosition), truncated: r.truncated}))
           .catch(() => ({rows:[], truncated:false})); // combos are additive — their failure shouldn't sink the wallet
         // redeemed positions no longer exist in /positions (balance is zero) —
         // synthesize them from the wallet's REDEEM activity, aggregated per market
-        const redeemsP = pagedFetch(
-          page => "https://data-api.polymarket.com/activity?" + new URLSearchParams({user:addr, type:"REDEEM", limit:"500", offset:String(page*500)}).toString(),
-          j => j)
+        const redeemsP = readPages("activity", {user:addr, type:"REDEEM", limit:500}, POS_MAX_PAGES)
           .then(r => {
             const byCond = new Map();
             for(const rec of r.out){
@@ -2693,15 +2629,9 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     const results = await Promise.all(currentWallets.map(async addr => {
       const rows = [];
       try{
-        for(let page = 0; page <= 10; page++){
-          const res = await fetchWithRetry(API + "?" + new URLSearchParams({user:addr,
-            start:String(start), end:String(until), limit:"500", offset:String(page*500)}), 2, 8000, {cache:"no-store"});
-          if(!res.ok) throw new Error("HTTP " + res.status);
-          const batch = await res.json();
-          if(!Array.isArray(batch)) throw new Error("Invalid activity response");
-          rows.push(...batch.map(r => ({...r, proxyWallet:addr})));
-          if(batch.length < 500) return {rows, failed:false};
-        }
+        const result = await readPages("activity", {user:addr, start, end:until, limit:500}, 11,
+          batch => { rows.push(...batch); });
+        return {rows, failed:result.truncated};
       }catch(e){}
       return {rows, failed:true};
     }));
@@ -2764,9 +2694,8 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     portfolioBusyRun = myRun;
     try{
       const values = await Promise.all(currentWallets.map(async addr => {
-        const res = await fetchWithRetry("https://data-api.polymarket.com/value?user=" + addr, 2, 8000, {cache:"no-store"});
-        if(!res.ok) throw new Error("HTTP " + res.status);
-        const rows = await res.json(), value = rows?.[0]?.value;
+        const {data} = await readData("value", {user:addr});
+        const value = data?.value;
         if(value == null || !Number.isFinite(Number(value))) throw new Error("Invalid portfolio value");
         return Number(value);
       }));
@@ -3305,14 +3234,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     if(comboCache.has(key)) return comboCache.get(key);
     const p = (async () => {
       // conditionId on a combo row == combo_condition_id; query by user, match by id
-      const qs = new URLSearchParams({user: r.proxyWallet, market_id: r.conditionId, limit: "50"});
-      let res = await fetchWithRetry("https://data-api.polymarket.com/v1/activity/combos?" + qs, 1, 15000);
-      if(!res.ok){ // param name fallback: fetch by user only and match client-side
-        res = await fetchWithRetry("https://data-api.polymarket.com/v1/activity/combos?" + new URLSearchParams({user:r.proxyWallet, limit:"100"}), 1, 15000);
-      }
-      if(!res.ok) throw new Error("HTTP " + res.status);
-      const j = await res.json();
-      const rows = Array.isArray(j) ? j : (j.activity || []);
+      const {out:rows} = await readPages("activity/combos", {user:r.proxyWallet, condition:r.conditionId, limit:50}, 1);
       const hit = rows.find(a => (a.combo_condition_id||"").toLowerCase() === key);
       if(!hit) throw new Error("Combo leg details unavailable");
       const legs = Array.isArray(hit.legs) ? hit.legs : [];
@@ -3445,15 +3367,8 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     if(posHistCache.has(key)) return posHistCache.get(key);
     const prom = (async () => {
       if(p.isCombo){
-        const qs = new URLSearchParams({user: p.proxyWallet, market_id: p.conditionId, limit: "500"});
-        let res = await fetch("https://data-api.polymarket.com/v1/activity/combos?" + qs,
-          {signal: AbortSignal.timeout(15000)});
-        if(!res.ok) // param-name fallback: fetch by user only, match client-side
-          res = await fetch("https://data-api.polymarket.com/v1/activity/combos?"
-            + new URLSearchParams({user: p.proxyWallet, limit: "500"}), {signal: AbortSignal.timeout(15000)});
-        if(!res.ok) throw new Error("HTTP " + res.status);
-        const j = await res.json();
-        return (Array.isArray(j) ? j : (j.activity || []))
+        const {out} = await readPages("activity/combos", {user:p.proxyWallet, condition:p.conditionId, limit:500}, 10);
+        return out
           .filter(a => (a.combo_condition_id||"").toLowerCase() === (p.conditionId||"").toLowerCase())
           .map(a => ({
             timestamp: a.timestamp, type: a.type || "", side: a.side || "", outcome: "",
@@ -3463,18 +3378,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
           }))
           .sort((x, y) => (y.timestamp||0) - (x.timestamp||0));
       }
-      const out = [];
-      for(let offset = 0; offset <= 4500; offset += 500){
-        const qs = new URLSearchParams({user: p.proxyWallet, market: p.conditionId,
-          limit: "500", offset: String(offset)});
-        const res = await fetch("https://data-api.polymarket.com/activity?" + qs,
-          {signal: AbortSignal.timeout(15000)});
-        if(!res.ok) throw new Error("HTTP " + res.status);
-        const rows = await res.json();
-        if(!Array.isArray(rows)) break;
-        out.push(...rows);
-        if(rows.length < 500) break;
-      }
+      const {out} = await readPages("activity", {user:p.proxyWallet, condition:p.conditionId, limit:500}, 10);
       return out.map(a => ({
         timestamp: a.timestamp, type: a.type || "", side: a.side || "",
         outcome: a.outcome || "", size: Number(a.size) || 0,
