@@ -580,6 +580,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       </div>
     </div>
 
+    <div id="savedAddressStatus" role="status" style="font-size:12px; overflow-wrap:anywhere" hidden></div>
     <div class="error" id="errorBox" role="alert"></div>
     <div class="progress" id="progressBox"><span class="spinner"></span><span id="progressText">Fetching…</span></div>
 
@@ -965,7 +966,35 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
       showBookmarkFeedback(false);
     }
   });
+  let savedAddressLoad = 0;
+  function clearSavedAddressStatus(){
+    savedAddressLoad++;
+    $("savedAddressStatus").hidden = true;
+    $("savedAddressStatus").textContent = "";
+  }
+  async function showSavedAddressProfiles(addresses){
+    const load = ++savedAddressLoad;
+    const status = $("savedAddressStatus");
+    status.hidden = false;
+    status.textContent = "Loaded saved addresses. Looking up Polymarket profiles…";
+    const labels = await Promise.all(addresses.map(async address => {
+      try{
+        const query = new URLSearchParams({address});
+        const res = await fetchWithRetry("https://gamma-api.polymarket.com/public-profile?" + query, 1, 5000);
+        if(res.ok){
+          const profile = await res.json();
+          const name = profile?.displayUsernamePublic === false ? "" : profile?.name?.trim();
+          const label = name || profile?.pseudonym?.trim();
+          if(label) return label;
+        }
+      }catch(e){}
+      return short(address) + " (username unavailable)";
+    }));
+    if(load !== savedAddressLoad) return;
+    status.textContent = "Loaded · " + labels.join(", ");
+  }
   $("addrInput").addEventListener("input", () => {
+    clearSavedAddressStatus();
     clearBookmarkFeedback();
     $("addrInput").removeAttribute("aria-invalid");
     renderSavedAddresses();
@@ -973,6 +1002,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
   $("clearAddressesBtn").addEventListener("click", () => {
     const input = $("addrInput");
     input.value = "";
+    clearSavedAddressStatus();
     input.removeAttribute("aria-invalid");
     clearBookmarkFeedback();
     $("errorBox").textContent = "";
@@ -988,6 +1018,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     renderSavedAddresses();
+    void showSavedAddressProfiles(parseAddresses(input.value).valid);
     return true;
   }
   $("addrInput").addEventListener("keydown", e => {
