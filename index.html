@@ -1089,18 +1089,27 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     $("savedAddressStatus").hidden = true;
     $("savedAddressStatus").textContent = "";
   }
-  async function getPolymarketProfileLabel(address){
-    try{
-      const query = new URLSearchParams({address});
-      const res = await fetchWithRetry("https://gamma-api.polymarket.com/public-profile?" + query, 1, 5000);
-      if(res.ok){
+  const profileRequests = new Map();
+  function getPolymarketProfileName(address){
+    const key = address.toLowerCase();
+    const pending = profileRequests.get(key);
+    if(pending) return pending;
+
+    const query = new URLSearchParams({address});
+    const request = fetchWithRetry("https://gamma-api.polymarket.com/public-profile?" + query, 1, 5000)
+      .then(async res => {
+        if(!res.ok) return "";
         const profile = await res.json();
         const name = profile?.displayUsernamePublic === false ? "" : profile?.name?.trim();
-        const label = name || profile?.pseudonym?.trim();
-        if(label) return label;
-      }
-    }catch(e){}
-    return short(address) + " (username unavailable)";
+        return name || profile?.pseudonym?.trim() || "";
+      })
+      .catch(() => "")
+      .finally(() => profileRequests.delete(key));
+    profileRequests.set(key, request);
+    return request;
+  }
+  async function getPolymarketProfileLabel(address){
+    return await getPolymarketProfileName(address) || short(address) + " (username unavailable)";
   }
   async function showSavedAddressProfiles(addresses){
     const load = ++savedAddressLoad;
@@ -1472,13 +1481,24 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
         + '#tokentxns" title="Copy the Polygonscan link" aria-label="Copy the Polygonscan link">⧉</button></span>';
     });
     box.innerHTML = cur.join("");
-    $("walletProfiles").innerHTML = currentWallets.map(a =>
+    box.classList.toggle("active", cur.length > 0);
+  }
+  function renderWalletProfiles(){
+    const box = $("walletProfiles");
+    box.innerHTML = currentWallets.map(a =>
       '<a class="wallet-profile" href="https://polymarket.com/profile/' + esc(a)
       + '" target="_blank" rel="noopener noreferrer" aria-label="Open Polymarket profile for ' + esc(a) + '">'
-      + 'Polymarket profile' + (currentWallets.length > 1 ? ' · ' + esc(short(a)) : '')
+      + '<span>' + esc(short(a)) + '</span>'
       + '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M10 14 21 3M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/></svg></a>'
     ).join("");
-    box.classList.toggle("active", cur.length > 0);
+    currentWallets.forEach((address, index) => {
+      const link = box.children[index];
+      getPolymarketProfileName(address).then(name => {
+        if(!name || !link.isConnected) return;
+        link.firstElementChild.textContent = name;
+        link.setAttribute("aria-label", "Open Polymarket profile for " + name);
+      });
+    });
   }
   $("walletsBox").addEventListener("click", e => {
     const b = e.target.closest(".wallet-copy");
@@ -1514,6 +1534,7 @@ button.badge-btn:hover{box-shadow:0 0 0 1px var(--primary) inset;}
     allRecords = []; filteredRecords = [];
     currentWallets = valid.slice();
     renderWalletTags();
+    renderWalletProfiles();
     // positions belong to the previous search — invalidate (and stale-guard any
     // in-flight fetch); if the Positions tab is selected reload right away, others
     // load lazily on first visit. Check the tab, not the wrap: the reset loop
